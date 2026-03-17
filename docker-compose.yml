@@ -2,9 +2,6 @@ version: '3.8'
 
 services:
 
-  # ────────────────────────────────────────────────────────
-  #  PostgreSQL
-  # ────────────────────────────────────────────────────────
   db:
     image: postgres:15-alpine
     restart: unless-stopped
@@ -20,9 +17,6 @@ services:
       timeout: 5s
       retries: 10
 
-  # ────────────────────────────────────────────────────────
-  #  Redis
-  # ────────────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -32,27 +26,20 @@ services:
       timeout: 3s
       retries: 10
 
-  # ────────────────────────────────────────────────────────
-  #  Django (Gunicorn)
-  # ────────────────────────────────────────────────────────
   web:
     build: .
     command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120
     volumes:
+      # Монтирование .:/app нужно только в dev для hot-reload.
+      # В production этот блок volumes нужно убрать — код берётся из образа (COPY . /app в Dockerfile).
       - .:/app
       - media_data:/app/media
       - static_data:/app/staticfiles
     ports:
       - "8000:8000"
-    # FIX: env_file указывает на .env, а не на .env.example.
-    # .env.example содержит placeholder-значения ("CHANGE-ME-...") и не должен
-    # использоваться в качестве источника секретов для запущенных сервисов.
     env_file:
       - .env
     environment:
-      # Эти значения перебивают .env для Docker-специфичных хостов.
-      # override=False в load_dotenv() не применяется для переменных из env_file,
-      # поэтому явные environment: значения всегда имеют приоритет.
       POSTGRES_HOST:         db
       POSTGRES_PORT:         ${POSTGRES_PORT:-5432}
       CELERY_BROKER_URL:     redis://redis:6379/0
@@ -63,10 +50,15 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # Health check на уровне приложения — проверяет и Django, и БД, и Redis.
+    # Балансировщик (Nginx / ALB) опрашивает этот эндпоинт перед отправкой трафика.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/v1/health/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s   # даём время на migrate + collectstatic в entrypoint
 
-  # ────────────────────────────────────────────────────────
-  #  Celery Worker
-  # ────────────────────────────────────────────────────────
   celery_worker:
     build: .
     command: celery -A config worker -l info --concurrency 4
@@ -87,13 +79,6 @@ services:
       redis:
         condition: service_healthy
 
-  # ────────────────────────────────────────────────────────
-  #  Celery Beat (планировщик)
-  #  FIX: убран django_celery_beat.schedulers:DatabaseScheduler —
-  #  пакет django-celery-beat не установлен и не нужен.
-  #  Расписание задач задаётся в config/celery_app.py через
-  #  app.conf.beat_schedule (crontab-подход, без БД).
-  # ────────────────────────────────────────────────────────
   celery_beat:
     build: .
     command: celery -A config beat -l info

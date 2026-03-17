@@ -1,19 +1,19 @@
 import uuid
 from django.db import models
-from django.conf import settings          # ← правильный импорт, без circular import
+from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from .managers import CustomUserManager
 
 
 class Role(models.TextChoices):
-    ADMIN          = 'ADMIN',          'Системный администратор'
-    RECTOR         = 'RECTOR',         'Ректор'
-    VICE_RECTOR    = 'VICE_RECTOR',    'Проректор'
-    SCIENCE_DEP    = 'SCIENCE_DEP',    'Научная часть'
+    ADMIN           = 'ADMIN',           'Системный администратор'
+    RECTOR          = 'RECTOR',          'Ректор'
+    VICE_RECTOR     = 'VICE_RECTOR',     'Проректор'
+    SCIENCE_DEP     = 'SCIENCE_DEP',     'Научная часть'
     STUDENT_AFFAIRS = 'STUDENT_AFFAIRS', 'Воспитательная часть'
-    DEAN           = 'DEAN',           'Декан'
-    HEAD_OF_DEPT   = 'HEAD_OF_DEPT',   'Заведующий кафедрой'
-    TEACHER        = 'TEACHER',        'Преподаватель'
+    DEAN            = 'DEAN',            'Декан'
+    HEAD_OF_DEPT    = 'HEAD_OF_DEPT',    'Заведующий кафедрой'
+    TEACHER         = 'TEACHER',         'Преподаватель'
 
 
 class User(AbstractUser):
@@ -28,17 +28,22 @@ class User(AbstractUser):
     patronymic   = models.CharField(max_length=100, blank=True, verbose_name="Отчество")
     phone_number = models.CharField(max_length=20, null=True, blank=True, verbose_name="Номер телефона")
 
-    faculty    = models.ForeignKey(
+    faculty = models.ForeignKey(
         'structure.Faculty',
         on_delete=models.SET_NULL,
         null=True, blank=True,
-        verbose_name="Факультет"
+        # related_name='users' — вместо дефолтного 'user_set'.
+        # Позволяет писать faculty.users.all() вместо faculty.user_set.all().
+        related_name='users',
+        verbose_name="Факультет",
     )
     department = models.ForeignKey(
         'structure.Department',
         on_delete=models.SET_NULL,
         null=True, blank=True,
-        verbose_name="Кафедра"
+        # related_name='users' — аналогично для кафедры.
+        related_name='users',
+        verbose_name="Кафедра",
     )
 
     USERNAME_FIELD  = 'email'
