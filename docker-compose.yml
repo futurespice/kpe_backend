@@ -1,0 +1,119 @@
+version: '3.8'
+
+services:
+
+  # ────────────────────────────────────────────────────────
+  #  PostgreSQL
+  # ────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-kpe_db}
+      POSTGRES_USER:     ${POSTGRES_USER:-kpe_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kpe_password}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kpe_user} -d ${POSTGRES_DB:-kpe_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ────────────────────────────────────────────────────────
+  #  Redis
+  # ────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ────────────────────────────────────────────────────────
+  #  Django (Gunicorn)
+  # ────────────────────────────────────────────────────────
+  web:
+    build: .
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120
+    volumes:
+      - .:/app
+      - media_data:/app/media
+      - static_data:/app/staticfiles
+    ports:
+      - "8000:8000"
+    # FIX: env_file указывает на .env, а не на .env.example.
+    # .env.example содержит placeholder-значения ("CHANGE-ME-...") и не должен
+    # использоваться в качестве источника секретов для запущенных сервисов.
+    env_file:
+      - .env
+    environment:
+      # Эти значения перебивают .env для Docker-специфичных хостов.
+      # override=False в load_dotenv() не применяется для переменных из env_file,
+      # поэтому явные environment: значения всегда имеют приоритет.
+      POSTGRES_HOST:         db
+      POSTGRES_PORT:         ${POSTGRES_PORT:-5432}
+      CELERY_BROKER_URL:     redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      USE_REDIS_CACHE:       "True"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ────────────────────────────────────────────────────────
+  #  Celery Worker
+  # ────────────────────────────────────────────────────────
+  celery_worker:
+    build: .
+    command: celery -A config worker -l info --concurrency 4
+    volumes:
+      - .:/app
+      - media_data:/app/media
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST:         db
+      POSTGRES_PORT:         ${POSTGRES_PORT:-5432}
+      CELERY_BROKER_URL:     redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      USE_REDIS_CACHE:       "True"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ────────────────────────────────────────────────────────
+  #  Celery Beat (планировщик)
+  #  FIX: убран django_celery_beat.schedulers:DatabaseScheduler —
+  #  пакет django-celery-beat не установлен и не нужен.
+  #  Расписание задач задаётся в config/celery_app.py через
+  #  app.conf.beat_schedule (crontab-подход, без БД).
+  # ────────────────────────────────────────────────────────
+  celery_beat:
+    build: .
+    command: celery -A config beat -l info
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST:         db
+      POSTGRES_PORT:         ${POSTGRES_PORT:-5432}
+      CELERY_BROKER_URL:     redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      USE_REDIS_CACHE:       "True"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  media_data:
+  static_data:

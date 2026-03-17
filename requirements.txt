@@ -1,0 +1,63 @@
+# Core
+Django==5.2
+asgiref==3.8.1
+sqlparse==0.5.3
+
+# REST API
+djangorestframework==3.15.2
+djangorestframework_simplejwt==5.3.1
+drf-spectacular==0.27.2
+
+# База данных
+psycopg2-binary==2.9.10
+
+# Filters
+django-filter==24.3
+
+# CORS
+django-cors-headers==4.4.0
+
+# Celery + Redis
+celery==5.4.0
+kombu==5.3.7
+redis==5.0.8
+billiard==4.2.1
+amqp==5.3.1
+vine==5.1.0
+
+# JWT
+PyJWT==2.9.0
+
+# Schema / OpenAPI
+uritemplate==4.1.1
+inflection==0.5.1
+PyYAML==6.0.2
+jsonschema==4.23.0
+
+# Web server
+gunicorn==22.0.0
+
+# Utils
+python-dotenv==1.0.1
+python-dateutil==2.9.0.post0
+tzdata==2024.2
+tzlocal==5.2
+six==1.16.0
+packaging==24.2
+
+# HTTP клиент
+requests==2.32.3
+urllib3==2.2.3
+charset-normalizer==3.3.2
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Криптомодуль (цифровые подписи + PDF-штампы)
+# ──────────────────────────────────────────────────────────────────────────────
+cryptography==42.0.8
+qrcode[pil]==7.4.2
+Pillow==10.4.0
+reportlab==4.2.2
+pypdf==4.3.1
+
+# MED-C FIX: django-debug-toolbar вынесен в requirements-dev.txt
+# Не добавлять сюда dev-инструменты — они попадают в production-образ.
