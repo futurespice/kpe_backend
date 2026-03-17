@@ -3,10 +3,20 @@ from rest_framework import serializers
 from .models import KPIIndicator, KPIValue, KPIValueStatus
 
 
+# Разрешённые типы для подтверждающих документов KPI
+_KPI_ALLOWED_CONTENT_TYPES = {
+    'application/pdf',
+    'image/jpeg',
+    'image/png',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+}
+_KPI_MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 МБ
+
+
 class KPIIndicatorSerializer(serializers.ModelSerializer):
     category_display = serializers.CharField(source='get_category_display', read_only=True)
 
-    # FIX: min_value/max_value должны быть Decimal, иначе DRF выдаёт UserWarning
     weight    = serializers.DecimalField(
         max_digits=3, decimal_places=2,
         min_value=Decimal('0'),
@@ -49,6 +59,20 @@ class KPIValueSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at',
         )
 
+    def validate_evidence_document(self, value):
+        """Валидация MIME-типа и размера загружаемого файла."""
+        if value is None:
+            return value
+        if value.content_type not in _KPI_ALLOWED_CONTENT_TYPES:
+            raise serializers.ValidationError(
+                "Разрешены только: PDF, JPEG, PNG, DOC, DOCX."
+            )
+        if value.size > _KPI_MAX_FILE_SIZE:
+            raise serializers.ValidationError(
+                "Размер файла не должен превышать 10 МБ."
+            )
+        return value
+
     def validate_period_month(self, value):
         if not (1 <= value <= 12):
             raise serializers.ValidationError("Месяц должен быть от 1 до 12.")
@@ -74,7 +98,6 @@ class KPIValueSerializer(serializers.ModelSerializer):
                 f"для этого критерия ({indicator.max_score})."
             )
 
-        # FIX: проверка дублирования — понятное сообщение вместо IntegrityError
         request = self.context.get('request')
         if request and indicator:
             period_month = data.get('period_month')
@@ -97,11 +120,15 @@ class KPIValueApproveSerializer(serializers.Serializer):
     status = serializers.ChoiceField(
         choices=[KPIValueStatus.APPROVED, KPIValueStatus.REJECTED]
     )
-    # FIX: min_value=Decimal('0') — нельзя утвердить отрицательный балл
+    # MED-4 FIX: min_value изменён с 0 на 0.01.
+    # Утверждение KPI с approved_value=0 создавало семантически некорректное
+    # состояние: статус APPROVED, но реальный вклад в рейтинг равен нулю.
+    # Это неотличимо от REJECTED по эффекту, но вводит в заблуждение
+    # пользователей и искажает аналитику.
     approved_value = serializers.DecimalField(
         max_digits=5, decimal_places=2,
         required=False,
-        min_value=Decimal('0'),
+        min_value=Decimal('0.01'),
     )
     comment = serializers.CharField(required=False, allow_blank=True, default='')
 

@@ -16,6 +16,10 @@ User = get_user_model()
 
 ANALYTICS_CACHE_TTL = 60 * 30  # 30 минут
 
+# LOW-2: допустимый диапазон года для параметров аналитики
+_YEAR_MIN = 2000
+_YEAR_MAX = 2100
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  KPIIndicator ViewSet
@@ -85,7 +89,18 @@ class KPIValueViewSet(
         return qs.filter(user=user)
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user, status=KPIValueStatus.SUBMITTED)
+        # HIGH-3 FIX: перехватываем IntegrityError от unique_together.
+        # Без этого два одновременных запроса (двойной клик, медленный интернет)
+        # оба проходили validate() → оба делали INSERT → один падал с IntegrityError
+        # → Django возвращал 500 вместо понятного 400.
+        from django.db import IntegrityError
+        from rest_framework import serializers as drf_serializers
+        try:
+            serializer.save(user=self.request.user, status=KPIValueStatus.SUBMITTED)
+        except IntegrityError:
+            raise drf_serializers.ValidationError(
+                {"non_field_errors": ["Вы уже подавали этот показатель за данный период."]}
+            )
 
     @action(detail=False, methods=['get'])
     def my(self, request):
@@ -125,7 +140,6 @@ class KPIValueViewSet(
         kpi_value = self.get_object()
         user      = request.user
 
-        # HIGH-6: блокируем повторное одобрение/отклонение финального статуса
         if kpi_value.status in (KPIValueStatus.APPROVED, KPIValueStatus.REJECTED):
             return Response(
                 {"detail": (
@@ -180,10 +194,7 @@ class KPIValueViewSet(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _invalidate_analytics_cache(kpi_value: KPIValue) -> None:
-    """
-    MED-1: инвалидируем только базовые ключи (без фильтров).
-    Запросы с month/year не кэшируются — они всегда свежие.
-    """
+    """Инвалидируем только базовые ключи (без фильтров по периоду)."""
     keys = [f"analytics:user:{kpi_value.user_id}:None:None"]
 
     if kpi_value.user.department_id:
@@ -237,6 +248,22 @@ def _parse_int_param(value, name):
         )
 
 
+def _validate_year(year_val):
+    """
+    LOW-2 FIX: проверяет, что год находится в допустимом диапазоне.
+    Без этой проверки year=0, year=9999, year=-500 принимались без ошибки —
+    запрос возвращал total_score: 0, и клиент не мог отличить "нет данных"
+    от "неверный параметр".
+    Возвращает None если год корректный, либо Response с 400 если нет.
+    """
+    if year_val is not None and not (_YEAR_MIN <= year_val <= _YEAR_MAX):
+        return Response(
+            {"detail": f"Параметр 'year' должен быть от {_YEAR_MIN} до {_YEAR_MAX}."},
+            status=400,
+        )
+    return None
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 #  Аналитика — пользователь
 # ──────────────────────────────────────────────────────────────────────────────
@@ -265,20 +292,23 @@ def analytics_user(request, user_id):
         return Response({"detail": "Нет доступа."}, status=403)
 
     month_val, err = _parse_int_param(request.query_params.get('month'), 'month')
-    if err: return err
-    year_val, err  = _parse_int_param(request.query_params.get('year'),  'year')
-    if err: return err
+    if err:
+        return err
+    year_val, err = _parse_int_param(request.query_params.get('year'), 'year')
+    if err:
+        return err
 
-    # LOW-B FIX: проверяем диапазон month после успешного парсинга.
-    # _parse_int_param принимал 0, 13, -5 без ошибки — запрос возвращал
-    # нули, вводя клиент в заблуждение.
     if month_val is not None and not (1 <= month_val <= 12):
         return Response(
             {"detail": "Параметр 'month' должен быть от 1 до 12."},
             status=400,
         )
 
-    # MED-1: кэшируем только запросы без фильтров
+    # LOW-2 FIX: проверка диапазона года
+    err = _validate_year(year_val)
+    if err:
+        return err
+
     use_cache = (month_val is None and year_val is None)
     cache_key = f"analytics:user:{user_id}:None:None"
 
@@ -333,7 +363,13 @@ def analytics_department(request, dept_id):
         return Response({"detail": "Нет доступа."}, status=403)
 
     year_val, err = _parse_int_param(request.query_params.get('year'), 'year')
-    if err: return err
+    if err:
+        return err
+
+    # LOW-2 FIX: проверка диапазона года
+    err = _validate_year(year_val)
+    if err:
+        return err
 
     use_cache = (year_val is None)
     cache_key = f"analytics:dept:{dept_id}:None"
@@ -403,7 +439,13 @@ def analytics_faculty(request, faculty_id):
         return Response({"detail": "Нет доступа."}, status=403)
 
     year_val, err = _parse_int_param(request.query_params.get('year'), 'year')
-    if err: return err
+    if err:
+        return err
+
+    # LOW-2 FIX: проверка диапазона года
+    err = _validate_year(year_val)
+    if err:
+        return err
 
     use_cache = (year_val is None)
     cache_key = f"analytics:faculty:{faculty_id}:None"
@@ -419,7 +461,6 @@ def analytics_faculty(request, faculty_id):
     if year_val:
         qs = qs.filter(period_year=year_val)
 
-    # LOW-1: исключаем пользователей без кафедры
     rows = (
         qs.exclude(user__department__isnull=True)
         .values('user__department__id', 'user__department__name')
@@ -462,7 +503,13 @@ def analytics_university(request):
         return Response({"detail": "Нет доступа."}, status=403)
 
     year_val, err = _parse_int_param(request.query_params.get('year'), 'year')
-    if err: return err
+    if err:
+        return err
+
+    # LOW-2 FIX: проверка диапазона года
+    err = _validate_year(year_val)
+    if err:
+        return err
 
     use_cache = (year_val is None)
     cache_key = "analytics:university:None"

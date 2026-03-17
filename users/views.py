@@ -4,6 +4,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.throttling import AnonRateThrottle
 from django_filters.rest_framework import DjangoFilterBackend
 from django.contrib.auth import get_user_model
 
@@ -11,6 +12,7 @@ from .serializers import (
     UserSerializer,
     UserCreateSerializer,
     UserUpdateSerializer,
+    UserSelfUpdateSerializer,
     CustomTokenObtainPairSerializer,
 )
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
@@ -25,6 +27,17 @@ _COOKIE_REFRESH_NAME = _JWT.get('AUTH_COOKIE_REFRESH',   'refresh_token')
 _COOKIE_SECURE       = _JWT.get('AUTH_COOKIE_SECURE',    not settings.DEBUG)
 _COOKIE_HTTPONLY     = _JWT.get('AUTH_COOKIE_HTTP_ONLY',  True)
 _COOKIE_SAMESITE     = _JWT.get('AUTH_COOKIE_SAMESITE',   'Strict')
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  HIGH-4 FIX: отдельный throttle для эндпоинта логина.
+#  Глобальный 'anon': '60/minute' позволял делать 60 попыток пароля в минуту
+#  с одного IP — это достаточно для брутфорса предсказуемых логинов ОшГУ.
+#  LoginRateThrottle ограничивает POST /auth/token/ до 5 запросов в минуту.
+#  Ставку можно настроить в settings.DEFAULT_THROTTLE_RATES['login'].
+# ──────────────────────────────────────────────────────────────────────────────
+class LoginRateThrottle(AnonRateThrottle):
+    scope = 'login'
 
 
 def _set_auth_cookies(response, access: str, refresh: str = None):
@@ -64,6 +77,8 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     В теле ответа возвращаются только данные пользователя.
     """
     serializer_class = CustomTokenObtainPairSerializer
+    # HIGH-4 FIX: жёсткий лимит на попытки логина
+    throttle_classes = [LoginRateThrottle]
 
     def post(self, request, *args, **kwargs):
         response = super().post(request, *args, **kwargs)
@@ -78,20 +93,12 @@ class CustomTokenRefreshView(TokenRefreshView):
     """
     POST /api/v1/auth/token/refresh/
     Читает refresh из httpOnly cookie, выставляет новый access в cookie.
-
-    MED-A FIX: request.data может быть QueryDict (immutable) при
-    Content-Type: application/x-www-form-urlencoded (Swagger, curl и т.д.).
-    Прямое присваивание request.data['refresh'] бросало:
-        AttributeError: This QueryDict instance is immutable
-    Решение: создаём изменяемую копию и вызываем сериализатор явно,
-    не трогая request.data.
     """
 
     def post(self, request, *args, **kwargs):
         refresh_from_cookie = request.COOKIES.get(_COOKIE_REFRESH_NAME)
 
         if 'refresh' not in request.data and refresh_from_cookie:
-            # MED-A FIX: не мутируем request.data — создаём отдельный dict
             data = dict(request.data)
             data['refresh'] = refresh_from_cookie
 
@@ -104,7 +111,6 @@ class CustomTokenRefreshView(TokenRefreshView):
             _set_auth_cookies(response, access, refresh)
             return response
 
-        # refresh пришёл в теле — стандартный путь
         response = super().post(request, *args, **kwargs)
         if response.status_code == 200:
             access  = response.data.pop('access',  None)
@@ -131,13 +137,11 @@ class UserViewSet(
             return UserCreateSerializer
         if self.action in ('update', 'partial_update'):
             return UserUpdateSerializer
+        if self.action == 'update_me':
+            return UserSelfUpdateSerializer
         return UserSerializer
 
     def get_queryset(self):
-        """
-        RLS-фильтр по ролям.
-        TEACHER видит только себя (HIGH-3 fix).
-        """
         user = self.request.user
         qs   = super().get_queryset()
 
@@ -157,8 +161,37 @@ class UserViewSet(
     def me(self, request):
         return Response(UserSerializer(request.user).data)
 
+    @action(detail=False, methods=['patch'], url_path='me/update')
+    def update_me(self, request):
+        """
+        LOW-7 FIX: позволяет любому авторизованному пользователю обновить
+        собственные безопасные поля (имя, отчество, телефон).
+        Ранее единственным способом изменить данные было обращение к ADMIN,
+        что создавало лишнюю нагрузку на администратора.
+        Роль, факультет, кафедру и is_active — только ADMIN через PATCH /auth/users/{id}/.
+        """
+        serializer = UserSelfUpdateSerializer(
+            request.user, data=request.data, partial=True
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(UserSerializer(request.user).data)
+
     @action(detail=False, methods=['post'])
     def logout(self, request):
+        """Полный logout — токен заносится в blacklist, cookies очищаются."""
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from rest_framework_simplejwt.exceptions import TokenError
+
+        refresh_token = request.COOKIES.get(_COOKIE_REFRESH_NAME)
+
+        if refresh_token:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except TokenError:
+                pass
+
         response = Response({"detail": "Выход выполнен."})
         _clear_auth_cookies(response)
         return response

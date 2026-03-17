@@ -6,6 +6,8 @@ from django.db import IntegrityError
 
 User = get_user_model()
 
+_PASSWORD_MAX_LENGTH = 128
+
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     @classmethod
@@ -51,9 +53,35 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = ('id', 'email', 'role', 'role_display', 'faculty_name', 'department_name')
 
 
+def _validate_faculty_department(data):
+    """
+    MED-3 FIX: кросс-валидация faculty ↔ department.
+    Django хранит оба FK независимо, поэтому можно создать пользователя с
+    faculty=IT_факультет и department=bio_кафедра (принадлежащей другому факультету).
+    Это ломает фильтрацию пользователей и всю аналитику по кафедрам/факультетам.
+    """
+    faculty    = data.get('faculty')
+    department = data.get('department')
+    if faculty and department and department.faculty_id != faculty.pk:
+        raise serializers.ValidationError({
+            "department": (
+                f"Кафедра «{department.name}» не принадлежит факультету «{faculty.name}». "
+                "Выберите кафедру из списка выбранного факультета."
+            )
+        })
+
+
 class UserCreateSerializer(serializers.ModelSerializer):
-    password         = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
-    password_confirm = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
+    password = serializers.CharField(
+        write_only=True, required=True,
+        max_length=_PASSWORD_MAX_LENGTH,
+        style={'input_type': 'password'},
+    )
+    password_confirm = serializers.CharField(
+        write_only=True, required=True,
+        max_length=_PASSWORD_MAX_LENGTH,
+        style={'input_type': 'password'},
+    )
 
     class Meta:
         model  = User
@@ -65,11 +93,6 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
     def validate_email(self, value):
         value = value.lower().strip()
-        # FIX #12: проверка exists() не является атомарной с последующим create_user.
-        # При параллельных запросах оба могут пройти exists()=False, затем один
-        # упадёт с IntegrityError (unique=True на поле email).
-        # Основная защита — unique constraint в БД + обёртка IntegrityError в create().
-        # Эта проверка даёт понятное сообщение в типичном (неконкурентном) случае.
         if User.objects.filter(email=value).exists():
             raise serializers.ValidationError("Пользователь с таким email уже существует.")
         return value
@@ -84,13 +107,14 @@ class UserCreateSerializer(serializers.ModelSerializer):
             last_name=data.get('last_name', ''),
         )
         validate_password(data['password'], user=temp_user)
+
+        # MED-3 FIX: кросс-валидация faculty ↔ department
+        _validate_faculty_department(data)
+
         return data
 
     def create(self, validated_data):
         password = validated_data.pop('password')
-        # FIX #12: перехватываем IntegrityError при race condition двух параллельных
-        # запросов регистрации с одинаковым email. Оба прошли validate_email,
-        # но один из них упадёт на уровне БД — возвращаем понятную ошибку 400.
         try:
             return User.objects.create_user(
                 email    = validated_data.pop('email'),
@@ -106,8 +130,11 @@ class UserCreateSerializer(serializers.ModelSerializer):
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):
+    """Сериализатор обновления пользователя для ADMIN."""
     password = serializers.CharField(
-        write_only=True, required=False, style={'input_type': 'password'}
+        write_only=True, required=False,
+        max_length=_PASSWORD_MAX_LENGTH,
+        style={'input_type': 'password'},
     )
 
     class Meta:
@@ -122,6 +149,15 @@ class UserUpdateSerializer(serializers.ModelSerializer):
             validate_password(value, user=self.instance)
         return value
 
+    def validate(self, data):
+        # MED-3 FIX: кросс-валидация при обновлении.
+        # При partial_update нужно взять текущие значения из instance,
+        # если поле не передано в запросе.
+        faculty    = data.get('faculty',    self.instance.faculty    if self.instance else None)
+        department = data.get('department', self.instance.department if self.instance else None)
+        _validate_faculty_department({'faculty': faculty, 'department': department})
+        return data
+
     def update(self, instance, validated_data):
         password = validated_data.pop('password', None)
         for attr, val in validated_data.items():
@@ -129,4 +165,21 @@ class UserUpdateSerializer(serializers.ModelSerializer):
         if password:
             instance.set_password(password)
         instance.save()
+        return instance
+
+
+class UserSelfUpdateSerializer(serializers.ModelSerializer):
+    """
+    LOW-7: Сериализатор для самообновления профиля обычным пользователем.
+    Позволяет изменить только безопасные поля — имя, отчество, номер телефона.
+    Роль, факультет, кафедру и статус может менять только ADMIN.
+    """
+    class Meta:
+        model  = User
+        fields = ('first_name', 'last_name', 'patronymic', 'phone_number')
+
+    def update(self, instance, validated_data):
+        for attr, val in validated_data.items():
+            setattr(instance, attr, val)
+        instance.save(update_fields=list(validated_data.keys()))
         return instance

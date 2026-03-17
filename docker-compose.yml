@@ -30,9 +30,15 @@ services:
     build: .
     command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120
     volumes:
-      # Монтирование .:/app нужно только в dev для hot-reload.
-      # В production этот блок volumes нужно убрать — код берётся из образа (COPY . /app в Dockerfile).
-      - .:/app
+      # MED-5 FIX: монтирование исходного кода (.:/app) УДАЛЕНО из production-файла.
+      # Ранее эта строка присутствовала здесь с комментарием "только для dev",
+      # но не была закомментирована — любое изменение файлов на хосте немедленно
+      # отражалось в контейнере, нарушая изоляцию Docker и позволяя подменить
+      # код без пересборки образа.
+      #
+      # Для локальной разработки с hot-reload используй docker-compose.override.yml,
+      # который автоматически применяется поверх этого файла:
+      #   docker-compose up  (применяет оба файла: docker-compose.yml + override)
       - media_data:/app/media
       - static_data:/app/staticfiles
     ports:
@@ -50,20 +56,17 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    # Health check на уровне приложения — проверяет и Django, и БД, и Redis.
-    # Балансировщик (Nginx / ALB) опрашивает этот эндпоинт перед отправкой трафика.
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/api/v1/health/ || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s   # даём время на migrate + collectstatic в entrypoint
+      start_period: 40s
 
   celery_worker:
     build: .
     command: celery -A config worker -l info --concurrency 4
     volumes:
-      - .:/app
       - media_data:/app/media
     env_file:
       - .env
@@ -82,8 +85,6 @@ services:
   celery_beat:
     build: .
     command: celery -A config beat -l info
-    volumes:
-      - .:/app
     env_file:
       - .env
     environment:

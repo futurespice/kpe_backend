@@ -1,4 +1,4 @@
-from rest_framework import viewsets, mixins, status
+from rest_framework import viewsets, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -72,4 +72,17 @@ class DepartmentViewSet(viewsets.ModelViewSet):
 
     def perform_destroy(self, instance):
         self._require_admin()
+
+        # LOW-4 FIX: запрет удаления кафедры с привязанными пользователями.
+        # FacultyViewSet аналогично проверяет departments.exists() перед удалением.
+        # Без этой проверки удаление кафедры молча ставило department=NULL
+        # всем её преподавателям — это ломало аналитику и фильтрацию.
+        user_count = instance.users.count()
+        if user_count > 0:
+            raise PermissionDenied(
+                f"Невозможно удалить кафедру «{instance.name}»: "
+                f"к ней привязаны {user_count} пользователь(-ей). "
+                "Перепривяжите пользователей к другой кафедре перед удалением."
+            )
+
         instance.delete()

@@ -6,10 +6,7 @@ from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  SECRET_KEY
-#  FIX CRIT-1: читается ТОЛЬКО из переменной окружения.
-#  Захардкоженное значение удалено — если SECRET_KEY не задан, сервер не стартует.
-#  Генерация: python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
+#  SECRET_KEY — только из env, захардкоженное значение удалено
 # ──────────────────────────────────────────────────────────────────────────────
 SECRET_KEY = os.environ.get('SECRET_KEY')
 if not SECRET_KEY:
@@ -21,7 +18,6 @@ if not SECRET_KEY:
 
 DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 
-# CRIT-2: ALLOWED_HOSTS из env, '*' запрещён
 _raw_hosts = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1')
 ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(',') if h.strip()]
 
@@ -36,7 +32,7 @@ INSTALLED_APPS = [
     # Third party
     'rest_framework',
     'rest_framework_simplejwt',
-    'rest_framework_simplejwt.token_blacklist',  # HIGH-1: JWT blacklist
+    'rest_framework_simplejwt.token_blacklist',
     'drf_spectacular',
     'corsheaders',
     'django_filters',
@@ -81,10 +77,7 @@ TEMPLATES = [
 WSGI_APPLICATION = 'config.wsgi.application'
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  База данных
-#  FIX CRIT-2: PostgreSQL — основная БД. SQLite оставлен закомментированным
-#  только для локальной разработки без Docker.
-#  Для тестов используй: pytest --ds=config.settings_test
+#  База данных — PostgreSQL (SQLite закомментирован для локальной разработки)
 # ──────────────────────────────────────────────────────────────────────────────
 DATABASES = {
     'default': {
@@ -98,7 +91,7 @@ DATABASES = {
     }
 }
 
-# Для локальной разработки без PostgreSQL — раскомментируй и закомментируй блок выше:
+# Для локальной разработки без PostgreSQL — раскомментируй:
 # DATABASES = {
 #     'default': {
 #         'ENGINE': 'django.db.backends.sqlite3',
@@ -107,7 +100,7 @@ DATABASES = {
 # }
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  Кэш (MED-3: без ping при старте, выбор через env)
+#  Кэш
 # ──────────────────────────────────────────────────────────────────────────────
 REDIS_URL        = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
 _USE_REDIS_CACHE = os.environ.get('USE_REDIS_CACHE', 'True') == 'True'
@@ -165,9 +158,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # ──────────────────────────────────────────────────────────────────────────────
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        # CRIT-5: CookieJWTAuthentication читает токен из httpOnly cookie
         'users.authentication.CookieJWTAuthentication',
-        # Для Swagger/API-клиентов с Bearer-заголовком
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
@@ -182,14 +173,19 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.UserRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        'anon': '60/minute',
-        'user': '300/minute',
+        'anon':  '60/minute',
+        'user':  '300/minute',
+        # HIGH-4 FIX: специальный лимит для эндпоинта логина.
+        # Без отдельного throttle brute-force получал 60 попыток/мин с одного IP.
+        # LoginRateThrottle в users/views.py использует этот scope.
+        # 5 попыток/мин — достаточно для нормальной работы, неприемлемо для брутфорса.
+        'login': '5/minute',
     },
     'EXCEPTION_HANDLER': 'rest_framework.views.exception_handler',
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  Simple JWT (HIGH-1: blacklist включён и работает)
+#  Simple JWT
 # ──────────────────────────────────────────────────────────────────────────────
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME':    timedelta(minutes=15),
@@ -199,7 +195,6 @@ SIMPLE_JWT = {
     'UPDATE_LAST_LOGIN':        True,
     'AUTH_HEADER_TYPES':        ('Bearer',),
     'TOKEN_OBTAIN_SERIALIZER':  'users.serializers.CustomTokenObtainPairSerializer',
-    # CRIT-5: настройки httpOnly cookies
     'AUTH_COOKIE':           'access_token',
     'AUTH_COOKIE_REFRESH':   'refresh_token',
     'AUTH_COOKIE_SECURE':    not DEBUG,
@@ -209,10 +204,6 @@ SIMPLE_JWT = {
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  drf-spectacular (OpenAPI 3.0 / Swagger)
-#  FIX drf_spectacular.W001: добавлены securitySchemes для обоих методов
-#  аутентификации — cookieAuth (httpOnly JWT) и bearerAuth (Authorization header).
-#  CookieJWTOpenApiAuthenticationExtension в users/authentication.py регистрирует
-#  cookieAuth автоматически. bearerAuth добавляется через SECURITY_DEFINITIONS.
 # ──────────────────────────────────────────────────────────────────────────────
 SPECTACULAR_SETTINGS = {
     'TITLE':       'KPI OshSU API',
@@ -227,7 +218,6 @@ SPECTACULAR_SETTINGS = {
     'VERSION':     '1.0.0',
     'SERVE_INCLUDE_SCHEMA':    False,
     'COMPONENT_SPLIT_REQUEST': True,
-    # Явно описываем оба метода аутентификации в Swagger UI
     'SECURITY': [
         {'cookieAuth': []},
         {'bearerAuth': []},
@@ -239,8 +229,6 @@ SPECTACULAR_SETTINGS = {
             'bearerFormat': 'JWT',
             'description':  'Введите access-токен из ответа POST /api/v1/auth/token/',
         },
-        # cookieAuth регистрируется автоматически через
-        # CookieJWTOpenApiAuthenticationExtension (users/authentication.py)
     },
 }
 
@@ -256,7 +244,6 @@ CELERY_TIMEZONE          = TIME_ZONE
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  CORS
-#  FIX: localhost убран из продакшн-списка — он нужен только в dev-окружении.
 # ──────────────────────────────────────────────────────────────────────────────
 if DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
@@ -264,7 +251,6 @@ else:
     CORS_ALLOW_ALL_ORIGINS  = False
     CORS_ALLOWED_ORIGINS    = [
         'https://kpi.oshsu.kg',
-        # localhost намеренно исключён из продакшн-настройки
     ]
 
 CORS_ALLOW_CREDENTIALS = True
@@ -283,53 +269,28 @@ DOCUMENT_VERIFY_URL_BASE = os.environ.get(
     'http://localhost:3000/verify/' if DEBUG else 'https://kpi.oshsu.kg/verify/',
 )
 
-# CRIT-3: Ключ для Fernet-шифрования приватных RSA-ключей в БД.
-#  FIX CRIT-3: читается ТОЛЬКО из переменной окружения. Захардкоженное значение удалено.
-#  Генерация: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 SIGNING_KEY_ENCRYPTION_KEY = os.environ.get('SIGNING_KEY_ENCRYPTION_KEY')
 if not SIGNING_KEY_ENCRYPTION_KEY:
     raise ImproperlyConfigured(
         "SIGNING_KEY_ENCRYPTION_KEY не задан в переменных окружения. "
-        "Приватные ключи подписи не могут храниться безопасно без ключа шифрования. "
         "Генерация: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
     )
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  Cookie / CSRF (CRIT-5)
+#  Cookie / CSRF
 # ──────────────────────────────────────────────────────────────────────────────
-CSRF_COOKIE_HTTPONLY  = False   # должен быть читаем JS для X-CSRFToken
+CSRF_COOKIE_HTTPONLY  = False
 CSRF_COOKIE_SAMESITE  = 'Strict'
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE    = not DEBUG
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  Настройки безопасности HTTPS
-#  FIX security.W004 + security.W008:
-#
-#  В продакшне (DEBUG=False) принудительно включаем:
-#    • SECURE_SSL_REDIRECT       — перенаправляет HTTP → HTTPS на уровне Django.
-#                                  Если перед Django стоит nginx/load balancer,
-#                                  который сам делает redirect — можно убрать.
-#    • SECURE_HSTS_SECONDS       — браузер будет обращаться только по HTTPS
-#                                  в течение 1 года (31536000 секунд).
-#    • SECURE_HSTS_INCLUDE_SUBDOMAINS — распространяет HSTS на субдомены.
-#    • SECURE_HSTS_PRELOAD       — разрешает включение домена в HSTS preload list.
-#    • SECURE_PROXY_SSL_HEADER   — Django доверяет заголовку X-Forwarded-Proto
-#                                  от nginx/proxy (обязателен при SECURE_SSL_REDIRECT
-#                                  за reverse proxy, иначе бесконечный редирект).
-#
-#  В DEBUG=True все эти настройки выключены — локальная разработка по http.
-#
-#  ⚠️  ВАЖНО перед включением HSTS в продакшне:
-#      Убедись, что весь сайт (включая субдомены) работает по HTTPS.
-#      HSTS нельзя отозвать мгновенно — браузер кэширует на HSTS_SECONDS секунд.
-#      Рекомендуется сначала поставить SECURE_HSTS_SECONDS = 300 (5 минут),
-#      проверить работу, затем увеличить до 31536000.
 # ──────────────────────────────────────────────────────────────────────────────
 if not DEBUG:
     SECURE_SSL_REDIRECT            = True
     SECURE_PROXY_SSL_HEADER        = ('HTTP_X_FORWARDED_PROTO', 'https')
-    SECURE_HSTS_SECONDS            = 31536000   # 1 год
+    SECURE_HSTS_SECONDS            = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD            = True
     SECURE_CONTENT_TYPE_NOSNIFF    = True

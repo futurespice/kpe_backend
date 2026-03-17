@@ -39,7 +39,7 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
         'task', 'task__creator',
         'sender', 'sender__faculty', 'sender__department',
         'recipient', 'recipient__faculty', 'recipient__department',
-    ).prefetch_related('child_routes')  # FIX #5: prefetch для get_child_count — устраняет N+1
+    ).prefetch_related('child_routes')
     serializer_class   = TaskRoutingSerializer
     permission_classes = [IsAuthenticated]
     parser_classes     = [MultiPartParser, FormParser, JSONParser]
@@ -57,13 +57,14 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
         ).distinct()
 
     def create(self, request, *args, **kwargs):
-        serializer = TaskCreateSerializer(data=request.data)
+        serializer = TaskCreateSerializer(
+            data=request.data, context={'request': request}
+        )
         serializer.is_valid(raise_exception=True)
 
         data          = serializer.validated_data
         recipient_ids = data['recipient_ids']
 
-        # FIX #10: материализуем queryset в список сразу — один SQL вместо трёх
         recipients = list(
             User.objects.filter(id__in=recipient_ids).select_related(
                 'department', 'department__faculty', 'faculty',
@@ -122,9 +123,6 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
 
     @action(detail=False, methods=['get'])
     def outbox(self, request):
-        # FIX #3: outbox возвращает ТОЛЬКО задачи, где пользователь является
-        # отправителем или создателем. Ранее get_queryset() включал также
-        # задачи где пользователь является получателем → outbox смешивался с inbox.
         qs = self.get_queryset().filter(
             models.Q(sender=request.user) | models.Q(task__creator=request.user)
         ).distinct()
@@ -157,7 +155,6 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
 
         recipient_ids = serializer.validated_data['recipient_ids']
 
-        # FIX #10: материализуем queryset сразу — один SQL
         recipients = list(
             User.objects.filter(id__in=recipient_ids).select_related(
                 'department', 'department__faculty', 'faculty'
@@ -195,6 +192,25 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
                             status=status.HTTP_403_FORBIDDEN,
                         )
 
+        # MED-2 FIX: проверяем дубли до bulk_create.
+        # Без проверки повторный вызов delegate() с теми же recipient_ids
+        # создавал дублирующиеся TaskRouting — пользователь видел задачу дважды в inbox.
+        recipient_id_set = {r.id for r in recipients}
+        already_assigned = set(
+            TaskRouting.objects.filter(
+                task=parent_route.task,
+                recipient__in=recipient_id_set,
+            ).values_list('recipient_id', flat=True)
+        )
+        if already_assigned:
+            names = ', '.join(
+                str(r) for r in recipients if r.id in already_assigned
+            )
+            return Response(
+                {"detail": f"Задача уже назначена следующим получателям: {names}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         with transaction.atomic():
             TaskRouting.objects.bulk_create([
                 TaskRouting(
@@ -214,35 +230,48 @@ class TaskRoutingViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin):
 
     @action(detail=True, methods=['patch'], url_path='status')
     def update_status(self, request, pk=None):
-        route = self.get_object()
+        # HIGH-2 FIX: обёртываем в atomic + select_for_update.
+        # Без блокировки два параллельных запроса (двойной клик или медленная сеть)
+        # оба проходят проверку FINAL_STATUSES и оба делают save() —
+        # задача, уже отмеченная COMPLETED, возвращалась в IN_PROGRESS.
+        # select_for_update() сериализует параллельные запросы на уровне БД.
+        with transaction.atomic():
+            try:
+                route = TaskRouting.objects.select_for_update().get(pk=pk)
+            except TaskRouting.DoesNotExist:
+                return Response(
+                    {"detail": "Маршрут задачи не найден."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
-        if route.recipient != request.user:
-            return Response(
-                {"detail": "Вы можете менять статус только своих задач."},
-                status=status.HTTP_403_FORBIDDEN,
+            if route.recipient != request.user:
+                return Response(
+                    {"detail": "Вы можете менять статус только своих задач."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            if route.status in FINAL_STATUSES:
+                return Response(
+                    {"detail": "Статус уже финальный и не может быть изменён."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            serializer = TaskStatusUpdateSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+
+            new_status = serializer.validated_data['status']
+            route.status = new_status
+            route.completed_at = (
+                timezone.now()
+                if new_status in FINAL_STATUSES
+                else None
             )
 
-        if route.status in FINAL_STATUSES:
-            return Response(
-                {"detail": "Статус уже финальный и не может быть изменён."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            if 'completion_report' in serializer.validated_data:
+                route.completion_report = serializer.validated_data['completion_report']
+            if 'completion_file' in serializer.validated_data:
+                route.completion_file = serializer.validated_data['completion_file']
 
-        serializer = TaskStatusUpdateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+            route.save()
 
-        new_status = serializer.validated_data['status']
-        route.status = new_status
-        route.completed_at = (
-            timezone.now()
-            if new_status in FINAL_STATUSES
-            else None
-        )
-
-        if 'completion_report' in serializer.validated_data:
-            route.completion_report = serializer.validated_data['completion_report']
-        if 'completion_file' in serializer.validated_data:
-            route.completion_file = serializer.validated_data['completion_file']
-
-        route.save()
         return Response({"detail": f"Статус изменён на «{route.get_status_display()}»."})

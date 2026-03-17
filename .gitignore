@@ -72,4 +72,6 @@ coverage.xml
 
 # ── Docker ────────────────────────────────────────────────────────────────────
 # docker-compose.yml и Dockerfile коммитим
+# docker-compose.override.yml — только для локальной разработки, не коммитим
+docker-compose.override.yml
 # данные томов не коммитим (они в volumes, не в репозитории)

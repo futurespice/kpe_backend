@@ -42,10 +42,7 @@ def _fetch_document(pk):
 
 
 def _get_or_create_signing_key(user) -> SigningKey:
-    """
-    Возвращает существующий ключ подписи или создаёт новый.
-    Приватный ключ шифруется Fernet перед сохранением в БД.
-    """
+    """Возвращает существующий ключ подписи или создаёт новый (зашифрованный)."""
     try:
         return SigningKey.objects.get(user=user)
     except SigningKey.DoesNotExist:
@@ -68,12 +65,11 @@ def _rebuild_stamped_pdf(document: Document) -> None:
     if not STAMPING_AVAILABLE:
         return
 
-    # FIX #7: используем контекстный менеджер — дескриптор закроется даже при исключении
     try:
         with document.file.open('rb') as f:
             original_bytes = f.read()
     except Exception as e:
-        logger.error(f"Cannot read document file for stamping: {e}")
+        logger.error("Cannot read document file for stamping: %s", e)
         return
 
     signatures = list(
@@ -147,15 +143,23 @@ class DocumentViewSet(
 
     @action(detail=True, methods=['post'], url_path='approve')
     def approve(self, request, pk=None):
-        # FIX #4: select_for_update() блокирует строку документа на время транзакции.
-        # Два одновременных запроса на согласование одного документа теперь
-        # выполняются последовательно, а не параллельно. Второй запрос повторно
-        # проверит is_fully_approved и получит 400 вместо IntegrityError → 500.
         try:
             with transaction.atomic():
                 document = Document.objects.select_for_update().prefetch_related(
                     'approvals__approved_by', 'signatures__signer'
                 ).get(pk=pk)
+
+                # MED-6 FIX: запрет согласования архивных документов.
+                # Без этой проверки документ мог получить подпись стадии HEAD_OF_DEPT
+                # уже после того, как был архивирован на стадии DIRECTOR.
+                # Это создавало логически некорректное состояние: архивный документ
+                # с активными цифровыми подписями.
+                if document.is_archived:
+                    return Response(
+                        {"detail": "Нельзя согласовывать архивный документ. "
+                                   "Сначала верните его из архива."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
                 if document.is_fully_approved:
                     return Response(
@@ -197,7 +201,6 @@ class DocumentViewSet(
                 if CRYPTO_AVAILABLE:
                     signing_key = _get_or_create_signing_key(request.user)
 
-                    # FIX #7: контекстный менеджер — файл закроется при любом исходе
                     with document.file.open('rb') as f:
                         file_bytes = f.read()
 
@@ -215,17 +218,16 @@ class DocumentViewSet(
                     )
                 else:
                     logger.warning(
-                        f"cryptography не установлена — документ {document.pk} "
-                        f"согласован без цифровой подписи."
+                        "cryptography не установлена — документ %s "
+                        "согласован без цифровой подписи.", document.pk
                     )
 
-                # Инвалидируем cached_property после создания нового согласования
                 document.invalidate_approvals_cache()
 
         except Document.DoesNotExist:
             return Response({"detail": "Документ не найден."}, status=status.HTTP_404_NOT_FOUND)
         except Exception as e:
-            logger.error(f"Approve failed for document {pk}: {e}", exc_info=True)
+            logger.error("Approve failed for document %s: %s", pk, e, exc_info=True)
             return Response(
                 {"detail": "Ошибка при согласовании документа. Попробуйте снова."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -236,7 +238,7 @@ class DocumentViewSet(
             fresh = _fetch_document(pk)
             _rebuild_stamped_pdf(fresh)
         except Exception as e:
-            logger.error(f"PDF stamping failed for document {pk}: {e}", exc_info=True)
+            logger.error("PDF stamping failed for document %s: %s", pk, e, exc_info=True)
 
         fresh = _fetch_document(pk)
         return Response(
@@ -317,13 +319,12 @@ def verify_document(request, verification_code):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    # FIX #7: контекстный менеджер — файл закроется при любом исходе
     try:
         with sig.document.file.open('rb') as f:
             current_bytes = f.read()
         current_hash = compute_file_hash(current_bytes)
     except Exception as e:
-        logger.error(f"Cannot read file for verification {verification_code}: {e}")
+        logger.error("Cannot read file for verification %s: %s", verification_code, e)
         return Response(
             {'valid': False, 'status': 'FILE_ERROR',
              'message': 'Не удалось прочитать файл документа.'},

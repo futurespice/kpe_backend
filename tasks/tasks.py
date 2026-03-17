@@ -12,10 +12,16 @@ def check_expired_tasks():
     Периодическая задача: проверка дедлайнов каждый час.
     Если task.deadline < now() AND status не финальный — ставим EXPIRED.
 
-    FIX MED-2: теперь также заполняется поле completed_at.
-    Ранее bulk update не устанавливал completed_at=now,
-    из-за чего аналитика (completed_in_time / completed_overdue)
-    не учитывала просроченные задачи — они имели completed_at=NULL.
+    LOW-3 FIX: убран лишний SELECT COUNT(*) перед UPDATE.
+    Старая схема:
+        count = expired_routes.count()   # SELECT COUNT(*)
+        if count > 0:
+            expired_routes.update(...)   # UPDATE
+    Проблема: между двумя запросами часть задач могла быть завершена
+    вручную → count был неточным, а лог вводил в заблуждение.
+
+    Новая схема: один UPDATE возвращает количество обновлённых строк.
+    Это атомарно и на 1 SQL-запрос дешевле.
     """
     now = timezone.now()
 
@@ -29,13 +35,13 @@ def check_expired_tasks():
         ]
     )
 
-    count = expired_routes.count()
+    # LOW-3 FIX: .update() возвращает число реально обновлённых строк
+    count = expired_routes.update(
+        status=TaskRoutingStatus.EXPIRED,
+        completed_at=now,
+    )
+
     if count > 0:
-        # FIX MED-2: добавляем completed_at=now
-        expired_routes.update(
-            status=TaskRoutingStatus.EXPIRED,
-            completed_at=now,
-        )
-        logger.info(f"Marked {count} TaskRouting items as EXPIRED (completed_at={now}).")
+        logger.info("Marked %d TaskRouting items as EXPIRED (completed_at=%s).", count, now)
 
     return count
